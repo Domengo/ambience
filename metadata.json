@@ -1,0 +1,6 @@
+{
+  "name": "The Hearth",
+  "description": "A tactile, ambient sanctuary for the living room screen.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
