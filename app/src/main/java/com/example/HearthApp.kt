@@ -37,6 +37,10 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import android.app.WallpaperManager
+import android.content.ComponentName
+import android.content.Context
+import androidx.compose.material.icons.filled.Wallpaper
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -45,22 +49,34 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.dialog
 import androidx.navigation.compose.rememberNavController
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewmodel.compose.viewModel
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.content.Intent
+import android.speech.RecognizerIntent
+import android.app.Activity
+import android.app.Application
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
-class HearthViewModel : ViewModel() {
-    var fireVol by mutableFloatStateOf(0.8f)
-    var rainVol by mutableFloatStateOf(0.4f)
-    var windVol by mutableFloatStateOf(0.2f)
+class HearthViewModel(application: Application) : AndroidViewModel(application) {
+    private val prefs = application.getSharedPreferences("hearth_prefs", android.content.Context.MODE_PRIVATE)
 
-    var isMuted by mutableStateOf(false)
+    var fireVol by mutableFloatStateOf(prefs.getFloat("fireVol", 0.8f))
+        private set
+    var rainVol by mutableFloatStateOf(prefs.getFloat("rainVol", 0.4f))
+        private set
+    var windVol by mutableFloatStateOf(prefs.getFloat("windVol", 0.2f))
+        private set
+
+    var isMuted by mutableStateOf(prefs.getBoolean("isMuted", false))
+        private set
     var isPlaying by mutableStateOf(false)
         private set
 
@@ -68,8 +84,24 @@ class HearthViewModel : ViewModel() {
     private var audioThread: Thread? = null
     @Volatile private var running = false
 
+    fun updateFireVol(v: Float) {
+        fireVol = v
+        prefs.edit().putFloat("fireVol", v).apply()
+    }
+
+    fun updateRainVol(v: Float) {
+        rainVol = v
+        prefs.edit().putFloat("rainVol", v).apply()
+    }
+
+    fun updateWindVol(v: Float) {
+        windVol = v
+        prefs.edit().putFloat("windVol", v).apply()
+    }
+
     fun toggleMute() {
          isMuted = !isMuted
+         prefs.edit().putBoolean("isMuted", isMuted).apply()
     }
 
     fun togglePlay() {
@@ -227,11 +259,13 @@ fun HearthApp(viewModel: HearthViewModel = viewModel()) {
         }
     }
 
+    val context = LocalContext.current
     Box(modifier = Modifier.fillMaxSize()) {
         NavHost(navController = navController, startDestination = "home", modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             composable("home") {
                 HomeScreen(
                     onNavigateToPlayer = { env ->
+                        context.getSharedPreferences("hearth_prefs", Context.MODE_PRIVATE).edit().putString("active_env_id", env.id).apply()
                         viewModel.startPlaying()
                         navController.navigate("player/${env.id}")
                     },
@@ -275,11 +309,11 @@ fun HearthApp(viewModel: HearthViewModel = viewModel()) {
         if (showMixModal) {
             MixModal(
                 fireVol = viewModel.fireVol,
-                onFireVolChange = { viewModel.fireVol = it },
+                onFireVolChange = { viewModel.updateFireVol(it) },
                 rainVol = viewModel.rainVol,
-                onRainVolChange = { viewModel.rainVol = it },
+                onRainVolChange = { viewModel.updateRainVol(it) },
                 windVol = viewModel.windVol,
-                onWindVolChange = { viewModel.windVol = it },
+                onWindVolChange = { viewModel.updateWindVol(it) },
                 onCancel = { showMixModal = false }
             )
         }
@@ -295,10 +329,42 @@ fun HomeScreen(
 ) {
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
-    var activeDomainIndex by remember { mutableIntStateOf(0) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val context = LocalContext.current
+
+    val speechRecognizerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val results = result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spokenText = results?.getOrNull(0)?.lowercase() ?: ""
+            
+            val matchedEnv = environments.find { 
+                spokenText.contains(it.title.lowercase().split(" ").first()) || 
+                spokenText.contains(it.id.split("_").first()) 
+            }
+            if (matchedEnv != null) {
+                 if (matchedEnv.isPremium) onNavigateToPaywall(matchedEnv) else onNavigateToPlayer(matchedEnv)
+            } else {
+                 coroutineScope.launch { snackbarHostState.showSnackbar("Couldn't find an atmosphere matching: \"$spokenText\"") }
+            }
+        }
+    }
+
+    val startVoiceSearch = {
+        try {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Say an atmosphere (e.g., 'Rainy Window')")
+            }
+            speechRecognizerLauncher.launch(intent)
+        } catch (e: Exception) {
+            coroutineScope.launch { snackbarHostState.showSnackbar("Voice search not available on this device") }
+        }
+    }
 
     Box(modifier = Modifier.fillMaxSize().noiseOverlay()) {
-        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
+        Column(modifier = Modifier.fillMaxSize().systemBarsPadding().padding(16.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.Top) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
@@ -313,11 +379,29 @@ fun HomeScreen(
                         modifier = Modifier.padding(top = 8.dp)
                     )
                 }
-                Box(
-                    modifier = Modifier.size(48.dp).background(MaterialTheme.colorScheme.primary, RoundedCornerShape(24.dp)).border(1.dp, MaterialTheme.colorScheme.surface, RoundedCornerShape(24.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Mic, contentDescription = "Voice Search", tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(24.dp))
+                Row {
+                    Box(
+                        modifier = Modifier.size(48.dp).background(MaterialTheme.colorScheme.primary, RoundedCornerShape(24.dp))
+                            .border(1.dp, MaterialTheme.colorScheme.surface, RoundedCornerShape(24.dp))
+                            .clickable {
+                                val intent = Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER).apply {
+                                    putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT, ComponentName(context, HearthWallpaperService::class.java))
+                                }
+                                context.startActivity(intent)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Wallpaper, contentDescription = "Set Wallpaper", tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(24.dp))
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(
+                        modifier = Modifier.size(48.dp).background(MaterialTheme.colorScheme.primary, RoundedCornerShape(24.dp))
+                            .border(1.dp, MaterialTheme.colorScheme.surface, RoundedCornerShape(24.dp))
+                            .clickable { startVoiceSearch() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Mic, contentDescription = "Voice Search", tint = MaterialTheme.colorScheme.tertiary, modifier = Modifier.size(24.dp))
+                    }
                 }
             }
             Spacer(modifier = Modifier.height(24.dp))
@@ -386,6 +470,7 @@ fun HomeScreen(
                 }
             }
         }
+        SnackbarHost(hostState = snackbarHostState, modifier = Modifier.align(Alignment.BottomCenter).systemBarsPadding())
     }
 }
 
@@ -480,7 +565,7 @@ fun PlayerScreen(
         )
         
         if (appTimerMinutes > 0 && !showOsd) {
-           Row(modifier = Modifier.align(Alignment.TopStart).padding(32.dp), verticalAlignment = Alignment.CenterVertically) {
+           Row(modifier = Modifier.align(Alignment.TopStart).systemBarsPadding().padding(32.dp), verticalAlignment = Alignment.CenterVertically) {
                Icon(Icons.Default.Timer, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(24.dp))
                Spacer(modifier = Modifier.width(8.dp))
                Text("$appTimerMinutes m", style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onPrimary)
@@ -488,12 +573,12 @@ fun PlayerScreen(
         }
 
         if (showOsd) {
-            Box(modifier = Modifier.align(Alignment.TopStart).padding(16.dp)) {
+            Box(modifier = Modifier.align(Alignment.TopStart).systemBarsPadding().padding(16.dp)) {
                 IconButton(onClick = onBack, modifier = Modifier.background(Color.Black.copy(alpha=0.5f), RoundedCornerShape(24.dp))) {
                     Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Back", modifier = Modifier.graphicsLayer { rotationZ = -90f }, tint = Color.White)
                 }
             }
-            Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color(0xFF0D1812).copy(alpha = 0.8f)).padding(24.dp)) {
+            Box(modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(Color(0xFF0D1812).copy(alpha = 0.8f)).systemBarsPadding().padding(24.dp)) {
                 Row(horizontalArrangement = Arrangement.SpaceEvenly, modifier = Modifier.fillMaxWidth()) {
                     val playIcon = if (appIsPlaying) Icons.Default.Pause else Icons.Default.PlayArrow
                     OsdPill(playIcon, onClick = onTogglePlay)
@@ -574,11 +659,11 @@ fun PremiumPaywallModal(env: Environment, onBack: () -> Unit) {
                 modifier = Modifier.fillMaxSize()
             )
             Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, MaterialTheme.colorScheme.primary))))
-            IconButton(onClick = onBack, modifier = Modifier.padding(16.dp).background(Color.Black.copy(alpha=0.5f), RoundedCornerShape(24.dp))) {
+            IconButton(onClick = onBack, modifier = Modifier.systemBarsPadding().padding(16.dp).background(Color.Black.copy(alpha=0.5f), RoundedCornerShape(24.dp))) {
                 Icon(Icons.Default.KeyboardArrowUp, contentDescription = "Back", modifier = Modifier.graphicsLayer { rotationZ = -90f }, tint = Color.White)
             }
         }
-        Column(modifier = Modifier.fillMaxWidth().padding(32.dp), verticalArrangement = Arrangement.Center) {
+        Column(modifier = Modifier.fillMaxWidth().systemBarsPadding().padding(32.dp), verticalArrangement = Arrangement.Center) {
             Text("Unlock the Full Library.", style = MaterialTheme.typography.displayMedium, color = MaterialTheme.colorScheme.tertiary)
             Spacer(modifier = Modifier.height(24.dp))
             BenefitsList()
